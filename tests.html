@@ -1,0 +1,113 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Testes</title>
+<pre id="out">rodando…</pre>
+<script type="module">
+import * as c from './core.js';
+
+const results = [];
+const eq = (name, got, want) => {
+  const ok = JSON.stringify(got) === JSON.stringify(want);
+  results.push(`${ok ? 'ok   ' : 'FALHA'} ${name}${ok ? '' : ` → ${JSON.stringify(got)} (esperado ${JSON.stringify(want)})`}`);
+};
+
+eq('valor com milhar e vírgula', c.parseMoney('R$ 1.234,56'), 123456);
+eq('valor com ponto decimal', c.parseMoney('12.5'), 1250);
+eq('milhar sem centavos', c.parseMoney('1.500'), 150000);
+eq('texto inválido', c.parseMoney('abc'), null);
+eq('negativo recusado', c.parseMoney('-5'), null);
+eq('virada de ano', c.addMonths('2026-12', 1), '2027-01');
+eq('mês anterior', c.addMonths('2027-01', -1), '2026-12');
+eq('dia 31 em fevereiro', c.dateInMonth('2027-02', 31), '2027-02-28');
+
+const card = { id: 'c1', closingDay: 3, dueDay: 10 };
+eq('antes do fechamento', c.invoiceMonth('2026-12-02', card), '2026-12');
+eq('no dia do fechamento', c.invoiceMonth('2026-12-03', card), '2027-01');
+eq('vencimento no mês seguinte', c.invoiceMonth('2026-12-10', { closingDay: 28, dueDay: 5 }), '2027-01');
+eq('fechamento 31 em mês curto', c.invoiceMonth('2027-02-28', { closingDay: 31, dueDay: 10 }), '2027-04');
+eq('parcelas somam o total', c.splitInstallments(10000, 3), [3334, 3333, 3333]);
+
+const s = c.emptyState();
+s.initialBalance = 100000;
+s.cards.push(card);
+s.transactions.push(
+  { id: '1', type: 'income', cents: 200000, date: '2026-12-05', category: 'Salário' },
+  { id: '2', type: 'expense', cents: 5000, date: '2026-12-06', category: 'Mercado' },
+  { id: '3', type: 'expense', cents: 30000, date: '2026-12-06', category: 'Compras', cardId: 'c1', installments: 3 },
+);
+s.bills.push({ id: 'b1', cents: 8000, dueDay: 15, start: '2026-12', recurring: true });
+
+eq('dezembro sem parcela ainda', c.summary(s, '2026-12').expense, 5000);
+eq('janeiro recebe 1ª parcela', c.summary(s, '2027-01').expense, 10000);
+eq('não há 4ª parcela', c.summary(s, '2027-04').expense, 0);
+eq('previsão desconta conta pendente', c.summary(s, '2026-12').forecast, 187000);
+eq('cartão não mexe no saldo antes de pagar', c.accountBalance(s, '2026-12-07'), 295000);
+s.paidInvoices[c.invoiceKey('c1', '2027-01')] = [{ cents: 10000, date: '2027-01-10' }];
+eq('fatura paga sai do saldo', c.accountBalance(s, '2027-01-10'), 285000);
+eq('fatura paga fica zerada', c.invoice(s, card, '2027-01').open, 0);
+eq('conta repete no mês seguinte', c.billsForMonth(s, '2027-01').length, 1);
+eq('conta não aparece antes do início', c.billsForMonth(s, '2026-11').length, 0);
+s.transactions.push({ id: '4', type: 'expense', cents: 8000, date: '2026-12-07', category: 'Casa', billId: 'b1', billMonth: '2026-12' });
+eq('conta paga sai das pendentes', c.summary(s, '2026-12').pendingBills, 0);
+
+eq('backup ida e volta', c.readBackup(JSON.stringify(s)).transactions.length, 4);
+let refused = false;
+try { c.readBackup('{"version":1}'); } catch { refused = true; }
+eq('backup incompleto recusado', refused, true);
+
+const x = c.emptyState();
+x.initialBalance = 10000;
+x.cards.push(card);
+x.transactions.push(
+  { id: 'a', type: 'income', cents: 500, date: '2026-12-05', category: 'Outros' },
+  { id: 'b', type: 'expense', cents: 200, date: '2026-12-05', category: 'Outros' },
+  { id: 'd', type: 'expense', cents: 900, date: '2026-11-20', category: 'Lazer', cardId: 'c1', installments: 1 },
+  { id: 'e', type: 'refund', cents: 400, date: '2026-11-21', category: 'Lazer', cardId: 'c1' },
+  { id: 'f', type: 'expense', cents: 1000, date: '2026-12-01', category: 'Outros' },
+);
+const rows = c.statement(x);
+eq('extrato: mais recente em cima', rows.map((r) => r.tx.id), ['b', 'a', 'f', 'e', 'd']);
+eq('extrato: retroativo entra na sua data', [rows[2].before, rows[2].after], [10000, 9000]);
+eq('extrato: saldo antes e depois', [rows[0].before, rows[0].after], [9500, 9300]);
+eq('extrato: cartão não mexe no saldo', rows[4].before === rows[4].after, true);
+eq('extrato bate com o saldo', rows[0].after, c.accountBalance(x, '2026-12-08'));
+eq('estorno abate a fatura', c.invoice(x, card, '2026-12').total, 500);
+eq('estorno abate a categoria', c.summary(x, '2026-12').byCategory.Lazer, 500);
+eq('estorno não vira receita', c.summary(x, '2026-12').income, 500);
+eq('limite usado', c.usedLimit(x, card), 500);
+eq('fatura vencida continua no limite', c.usedLimit(x, card), 500);
+eq('fatura em aberto listada', c.openInvoices(x).map((i) => [i.month, i.open]), [['2026-12', 500]]);
+eq('avisos: 2 antes, no dia e depois', c.reminders(x, '2026-12-01').map((r) => r.at), ['2026-12-08T09:00', '2026-12-10T09:00', '2026-12-11T09:00']);
+eq('avisos passados não voltam', c.reminders(x, '2026-12-11').length, 1);
+eq('limite conta parcelas futuras', c.usedLimit(s, card), 20000);
+x.paidInvoices[c.invoiceKey('c1', '2026-12')] = [{ cents: 500, date: '2026-12-08' }];
+eq('pagamento aparece no extrato', [c.statement(x)[0].kind, c.statement(x)[0].after], ['payment', 8800]);
+x.transactions.push({ id: 'g', type: 'expense', cents: 1234, date: '2026-12-02', category: 'Outros', description: '=1+1;"a"' });
+eq('csv protege texto', c.monthCsv(x, '2026-12').includes(`"'=1+1;""a""";"Outros";"Despesa";"Conta";"";-12,34`), true);
+
+eq('paga: sem aviso e sem limite', [c.reminders(x, '2026-12-01').filter((r) => r.id.includes('2026-12|')).length, c.openInvoices(x).length], [0, 0]);
+const before = c.accountBalance(x, '2026-12-31');
+x.paidInvoices[c.invoiceKey('c1', '2026-12')] = [{ cents: 500, outside: true, date: '2026-12-08' }];
+eq('já estava paga: não sai do saldo', c.accountBalance(x, '2026-12-31'), before + 500);
+eq('já estava paga: fora do extrato', c.statement(x).some((r) => r.kind === 'payment'), false);
+
+x.paidInvoices[c.invoiceKey('c1', '2026-12')] = [{ cents: 200, date: '2026-12-08' }];
+eq('parcial: sobra em aberto', c.invoice(x, card, '2026-12').open, 300);
+eq('parcial: limite só do que falta', c.usedLimit(x, card), 300);
+x.paidInvoices[c.invoiceKey('c1', '2026-12')].push({ cents: 100, date: '2026-12-09' });
+eq('parciais ficam separados no extrato', c.statement(x).filter((r) => r.kind === 'payment').map((r) => [r.date, r.cents]), [['2026-12-09', 100], ['2026-12-08', 200]]);
+const old = c.emptyState();
+old.paidInvoices = { 'c1|2026-12': { cents: 500, outside: 300, date: '2026-12-08' } };
+eq('backup antigo é convertido', c.readBackup(JSON.stringify(old)).paidInvoices['c1|2026-12'], [{ cents: 200, date: '2026-12-08' }, { cents: 300, date: '2026-12-08', outside: true }]);
+eq('data dia/mês/ano', [c.parseDate('8/12/2026'), c.formatDate('2026-12-08')], ['2026-12-08', '08/12/2026']);
+eq('data que não existe', [c.parseDate('31/02/2026'), c.parseDate('2026-12-08')], [null, null]);
+const b = c.emptyState();
+b.cards.push(card);
+b.bills.push({ id: 'n', name: 'Netflix', cents: 4000, dueDay: 20, start: '2026-12', recurring: true, method: 'card', cardId: 'c1' });
+eq('conta no cartão pesa no mês da fatura', [c.summary(b, '2026-12').pendingBills, c.summary(b, '2027-01').pendingBills], [0, 4000]);
+eq('aviso de cobrança no dia', c.reminders(b, '2026-12-01')[0].at, '2026-12-20T09:00');
+eq('conta vencida pede confirmação', c.dueBills(b, '2026-12-20').length, 1);
+
+const failed = results.filter((r) => r.startsWith('FALHA')).length;
+document.getElementById('out').textContent = `${results.length - failed}/${results.length} passaram\n\n${results.join('\n')}`;
+</script>

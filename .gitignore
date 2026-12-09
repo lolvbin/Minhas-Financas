@@ -1,0 +1,12 @@
+# Chave que assina o app: quem a tiver pode publicar "atualizações" falsas dele.
+android/chave.keystore
+android/senha.txt
+
+# Gerado por android/build.sh
+android/build/
+*.apk
+*.idsig
+
+# Páginas e dados temporários de teste
+_*.html
+_*.json

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f766e">
+  <title>Minhas Finanças</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon-192.png">
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <button data-act="month" data-n="-1" aria-label="Mês anterior">‹</button>
+    <h1 id="month"></h1>
+    <button data-act="month" data-n="1" aria-label="Próximo mês">›</button>
+    <button data-act="settings" class="gear" aria-label="Ajustes">⚙</button>
+  </header>
+  <main id="view"></main>
+  <button id="fab" data-act="newTx" aria-label="Novo lançamento">+</button>
+  <nav>
+    <button data-tab="home">Início</button>
+    <button data-tab="list">Extrato</button>
+    <button data-tab="cards">Cartões</button>
+    <button data-tab="bills">Contas</button>
+    <button data-tab="goals">Metas</button>
+  </nav>
+  <dialog id="dialog"><form id="form"></form></dialog>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
