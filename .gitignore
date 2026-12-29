@@ -10,3 +10,10 @@ android/build/
 # Páginas e dados temporários de teste
 _*.html
 _*.json
+
+# Segredos e banco local do servidor
+.env
+data/
+*.db
+*.db-wal
+*.db-shm

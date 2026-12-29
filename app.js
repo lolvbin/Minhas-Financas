@@ -1,6 +1,7 @@
 import * as c from './core.js';
 
 const KEY = 'financas';
+const SYNC_KEY = 'financas_sync';
 const EXPENSE = ['Mercado', 'Alimentação', 'Transporte', 'Casa', 'Saúde', 'Lazer', 'Estudos', 'Compras', 'Assinaturas', 'Outros'];
 const INCOME = ['Salário', 'Extra', 'Presente', 'Outros'];
 // Cores dos cartões; a primeira é a padrão do app.
@@ -18,13 +19,67 @@ let tab = 'home';
 const filter = { type: 'all', from: '', to: '', days: 5 };
 let cardId = ''; // cartão aberto na tela de lançamentos
 
+const emptyDeleted = () => ({ transactions: [], cards: [], bills: [], goals: [] });
+const defaultServerUrl = () =>
+  window.Android || location.hostname === 'app.local' || !location.protocol.startsWith('http')
+    ? 'http://100.96.172.97:3003'
+    : '';
+let syncMeta = loadSyncMeta();
+let pendingReviews = [];
+let serverConfig = null;
+let pluggyConfigured = false;
+let syncStatus = 'idle'; // idle | online | offline | busy
+let syncNotice = '';
+let syncTimer = null;
+
+function loadSyncMeta() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SYNC_KEY) || 'null');
+    if (raw && typeof raw === 'object') {
+      return {
+        serverUrl: typeof raw.serverUrl === 'string' ? raw.serverUrl : defaultServerUrl(),
+        revision: Number(raw.revision || 0),
+        dirty: Boolean(raw.dirty),
+        deletedIds: { ...emptyDeleted(), ...(raw.deletedIds || {}) },
+        lastSyncedAt: raw.lastSyncedAt || '',
+      };
+    }
+  } catch { /* ignora meta corrompida */ }
+  return { serverUrl: defaultServerUrl(), revision: 0, dirty: false, deletedIds: emptyDeleted(), lastSyncedAt: '' };
+}
+
+function saveSyncMeta() {
+  try { localStorage.setItem(SYNC_KEY, JSON.stringify(syncMeta)); } catch { /* sem espaço */ }
+  updateSyncButton();
+}
+
+function apiBase() {
+  return (syncMeta.serverUrl || '').replace(/\/+$/, '');
+}
+
+function updateSyncButton() {
+  const btn = $('#syncBtn');
+  if (!btn) return;
+  btn.hidden = demo;
+  btn.classList.remove('online', 'offline', 'dirty', 'busy');
+  if (syncStatus === 'busy') btn.classList.add('busy');
+  else if (syncStatus === 'offline') btn.classList.add(syncMeta.dirty ? 'dirty' : 'offline');
+  else if (syncMeta.dirty) btn.classList.add('dirty');
+  else if (syncStatus === 'online') btn.classList.add('online');
+  btn.title = syncStatus === 'busy'
+    ? 'Sincronizando…'
+    : syncStatus === 'offline'
+    ? (syncMeta.dirty ? 'Servidor offline · alterações salvas localmente' : 'Servidor offline')
+    : 'Sincronizar com servidor e Open Finance';
+}
+
 function load() {
   const saved = localStorage.getItem(KEY);
   // Se o que está salvo estiver corrompido, o erro aparece e nada é sobrescrito.
   return saved ? c.readBackup(saved) : c.emptyState();
 }
 
-function save() {
+function save({ skipRemote = false } = {}) {
   try {
     localStorage.setItem(KEY, JSON.stringify(state));
   } catch {
@@ -33,6 +88,93 @@ function save() {
   render();
   autoBackup();
   scheduleReminders();
+  if (!skipRemote && !demo) {
+    syncMeta.dirty = true;
+    saveSyncMeta();
+    scheduleServerSync();
+  }
+}
+
+function scheduleServerSync(delay = 500) {
+  if (demo) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => { syncWithServer(); }, delay);
+}
+
+async function apiJson(path, options = {}) {
+  const res = await fetch(`${apiBase()}${path}`, {
+    ...options,
+    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function adoptServerPayload(data) {
+  if (data.state) {
+    state = c.readBackup(JSON.stringify(data.state));
+    localStorage.setItem(KEY, JSON.stringify(state));
+  }
+  if (typeof data.revision === 'number') syncMeta.revision = data.revision;
+  if (Array.isArray(data.pendingReviews)) pendingReviews = data.pendingReviews;
+  if (data.config) serverConfig = data.config;
+  if (typeof data.pluggyConfigured === 'boolean') pluggyConfigured = data.pluggyConfigured;
+  syncMeta.dirty = false;
+  syncMeta.deletedIds = emptyDeleted();
+  syncMeta.lastSyncedAt = new Date().toISOString();
+  saveSyncMeta();
+}
+
+async function syncWithServer({ triggerPluggy = false, syncFromDate = '' } = {}) {
+  if (demo || syncStatus === 'busy') return false;
+  syncStatus = 'busy';
+  updateSyncButton();
+  try {
+    const hasLocalData = state.transactions.length > 0 || state.cards.length > 0 || state.bills.length > 0 || state.initialBalance !== 0;
+    if (syncMeta.dirty || (syncMeta.revision === 0 && hasLocalData)) {
+      const merged = await apiJson('/api/sync/merge', {
+        method: 'POST',
+        body: JSON.stringify({
+          state,
+          baseRevision: syncMeta.revision,
+          deletedIds: syncMeta.deletedIds,
+        }),
+      });
+      adoptServerPayload(merged);
+      if (merged.mergedDuplicates > 0) {
+        syncNotice = `${merged.mergedDuplicates} lançamento(s) manual(is) feito(s) offline foram vinculados automaticamente ao banco sem duplicar.`;
+      }
+    }
+
+    if (triggerPluggy) {
+      const synced = await apiJson('/api/pluggy/sync', {
+        method: 'POST',
+        body: JSON.stringify(syncFromDate ? { syncFromDate } : {}),
+      });
+      adoptServerPayload(synced);
+      const s = synced.summary || {};
+      syncNotice = `Open Finance sincronizado: ${s.imported || 0} importado(s), ${s.review || 0} para revisar, ${s.skipped || 0} já processado(s).`;
+    } else {
+      const fresh = await apiJson('/api/state');
+      adoptServerPayload(fresh);
+    }
+
+    syncStatus = 'online';
+    updateSyncButton();
+    render();
+    autoBackup();
+    scheduleReminders();
+    return true;
+  } catch (err) {
+    syncStatus = 'offline';
+    updateSyncButton();
+    if (triggerPluggy) {
+      syncNotice = `Não foi possível sincronizar agora: ${err.message}`;
+      render();
+    }
+    return false;
+  }
 }
 
 function scheduleReminders() {
@@ -163,6 +305,69 @@ function invoiceHeader(card, inv) {
 const payButton = (card, inv) =>
   inv.open ? button('Registrar pagamento', 'payInvoice', c.invoiceKey(card.id, month), 'btn wide') : '';
 
+// Itens do Open Finance que pedem confirmação (suspeita de duplicata, conta fixa ou fatura).
+function reviewAlerts() {
+  if (!pendingReviews.length) return '';
+  const items = pendingReviews.slice(0, 15).map((item) => {
+    const tx = item.mappedTx;
+    const plus = tx.type === 'income' || tx.type === 'refund';
+    const card = tx.cardId && find('cards', tx.cardId);
+    const candTx = item.candidateTxId && find('transactions', item.candidateTxId);
+    const candBill = item.candidateBillId && find('bills', item.candidateBillId);
+    let reasonText = 'Novo lançamento do banco';
+    let btns = '';
+
+    if (item.reason === 'possible_duplicate' && candTx) {
+      reasonText = `Possível duplicata de "${candTx.description || candTx.category}" (${day(candTx.date)})`;
+      btns = button('Mesma compra (vincular)', 'reviewLink', item.externalId, 'btn') +
+        button('Importar separada', 'reviewImport', item.externalId, 'btn ghost') +
+        button('Ignorar', 'reviewIgnore', item.externalId, 'btn ghost');
+    } else if (item.reason === 'matches_bill' && candBill) {
+      reasonText = `Combina com a conta fixa "${candBill.name}"`;
+      btns = button(`Dar baixa em ${esc(candBill.name)}`, 'reviewBill', item.externalId, 'btn') +
+        button('Importar avulsa', 'reviewImport', item.externalId, 'btn ghost') +
+        button('Ignorar', 'reviewIgnore', item.externalId, 'btn ghost');
+    } else if (item.reason === 'card_invoice_payment') {
+      const invMonth = item.candidateInvoiceKey ? item.candidateInvoiceKey.split('|')[1] : '';
+      reasonText = `Pagamento de fatura${invMonth ? ` (${monthName(invMonth)})` : ''}`;
+      btns = button('Registrar pagamento', 'reviewInvoice', item.externalId, 'btn') +
+        button('Ignorar', 'reviewIgnore', item.externalId, 'btn ghost');
+    } else if (item.reason === 'internal_transfer_unmatched') {
+      reasonText = 'Transferência entre contas próprias (sem par encontrado)';
+      btns = button('Importar', 'reviewImport', item.externalId, 'btn') +
+        button('Ignorar (interna)', 'reviewIgnore', item.externalId, 'btn ghost');
+    } else {
+      btns = button('Importar', 'reviewImport', item.externalId, 'btn') +
+        button('Ignorar', 'reviewIgnore', item.externalId, 'btn ghost');
+    }
+
+    const meta = [day(tx.date), item.bankName, card ? `crédito ${card.name}` : 'conta', tx.category].filter(Boolean);
+    return `<div class="review-item">
+      <div class="review-head">
+        <div><div>${esc(tx.description || tx.category)}</div>
+          <div class="muted">${meta.map(esc).join(' · ')}</div>
+          <div class="muted">${esc(reasonText)}</div></div>
+        <div class="value ${plus ? 'good' : 'out'}">${plus ? '+' : '−'} ${money(tx.cents)}</div>
+      </div>
+      <div class="review-actions">${btns}</div>
+    </div>`;
+  });
+  const extra = pendingReviews.length > 15 ? nothing(`Mostrando 15 de ${pendingReviews.length} itens pendentes.`) : '';
+  return section(`Revisar do Open Finance (${pendingReviews.length})`, items.join('') + extra);
+}
+
+function syncBanner() {
+  if (demo) return '';
+  const parts = [];
+  if (syncStatus === 'offline' && syncMeta.dirty) {
+    parts.push('Servidor offline — seus lançamentos manuais estão salvos no aparelho e serão sincronizados sem duplicar quando o servidor voltar.');
+  }
+  if (syncNotice) parts.push(syncNotice);
+  if (!parts.length) return '';
+  return section('Sincronização', parts.map((p) => `<p class="sync-notice">${esc(p)}</p>`).join('') +
+    (syncNotice ? button('Ok', 'dismissNotice', '', 'btn ghost') : ''));
+}
+
 const screens = {
   home() {
     const s = c.summary(state, month);
@@ -179,6 +384,8 @@ const screens = {
       : '';
     return (
       setup +
+      syncBanner() +
+      reviewAlerts() +
       due +
       billAlerts() +
       (near.length ? section('Atenção ao limite', near.join('')) : '') +
@@ -373,7 +580,12 @@ function upsert(list, item) {
   if (i < 0) list.push(item);
   else list[i] = item;
 }
-const remove = (key, id) => () => { state[key] = state[key].filter((x) => x.id !== id); };
+const remove = (key, id) => () => {
+  state[key] = state[key].filter((x) => x.id !== id);
+  if (syncMeta.deletedIds[key] && !syncMeta.deletedIds[key].includes(id)) {
+    syncMeta.deletedIds[key].push(id);
+  }
+};
 const BAD_VALUE = 'Digite um valor maior que zero, como 25,90.';
 const BAD_DATE = 'Data inválida. Use dia/mês/ano, como 08/12/2026.';
 
@@ -398,6 +610,9 @@ function txForm(tx) {
       const item = { id: old.id || uid(), type: data.type, cents, description: data.description.trim(), category: data.category, date };
       if (old.note) item.note = old.note;
       if (old.how && !cardId) item.how = old.how;
+      if (old.externalId) item.externalId = old.externalId;
+      if (old.source) item.source = old.source;
+      if (old.bankName) item.bankName = old.bankName;
       if (cardId) Object.assign(item, { cardId, installments: data.type === 'refund' ? 1 : Number(data.installments) });
       if (old.billId) Object.assign(item, { billId: old.billId, billMonth: old.billMonth });
       upsert(state.transactions, item);
@@ -443,6 +658,7 @@ function cardForm(card) {
       const item = { id: old.id || uid(), name: d.name.trim(), closingDay: Number(d.closingDay), dueDay: Number(d.dueDay) };
       if (limit) item.limit = limit;
       if (d.color) item.color = d.color;
+      if (old.pluggyAccountId) item.pluggyAccountId = old.pluggyAccountId;
       upsert(state.cards, item);
     },
     card && (() => {
@@ -569,22 +785,59 @@ function goalForm(goal) {
 
 function settingsForm() {
   const sign = state.initialBalance < 0 ? '-' : '';
+  const cfg = serverConfig || { autoImport: true, importFutureInstallments: true, ignoreInternalTransfers: true, syncFromDate: '' };
+  const banksHtml = Object.values(cfg.bankMeta || {})
+    .map((b) => `<div class="muted">${esc(b.name)}: ${b.status === 'UPDATED' ? 'conectado' : esc(b.status || 'aguardando')}</div>`)
+    .join('');
+  const syncBlock = demo
+    ? ''
+    : `<div class="settings-group">
+        <h3>Servidor & Open Finance</h3>
+        ${nothing(syncStatus === 'online' ? `Servidor online${cfg.lastSyncAt ? ` · última sync ${new Date(cfg.lastSyncAt).toLocaleString('pt-BR')}` : ''}` : 'Servidor offline (funcionando localmente).')}
+        ${banksHtml}
+        ${field('URL do servidor (vazio = mesmo endereço)', 'serverUrl', syncMeta.serverUrl, 'placeholder="http://100.96.172.97:3003"')}
+        ${dateField('Sincronizar bancos a partir de', 'syncFromDate', cfg.syncFromDate || '')}
+        <label><input type="checkbox" name="autoImport" ${cfg.autoImport !== false ? 'checked' : ''}>Importar automaticamente (só duplicatas pedem confirmação)</label>
+        <label><input type="checkbox" name="importFutureInstallments" ${cfg.importFutureInstallments !== false ? 'checked' : ''}>Importar parcelas futuras do cartão</label>
+        <label><input type="checkbox" name="ignoreInternalTransfers" ${cfg.ignoreInternalTransfers !== false ? 'checked' : ''}>Ignorar transferências entre seus próprios bancos</label>
+        ${button('Sincronizar bancos agora (Open Finance)', 'pluggySync', '', 'btn wide')}
+      </div>`;
+
   openForm(
     'Ajustes',
     field('Saldo inicial (quanto você tinha ao começar)', 'balance', sign + centsToInput(Math.abs(state.initialBalance)), 'inputmode="text" required') +
-      nothing('Os dados ficam só neste celular. Faça backup de vez em quando.') +
+      syncBlock +
+      '<div class="settings-group"><h3>Backup</h3>' +
       (native && !demo
         ? nothing(native.hasFolder() ? `Backup automático ligado. Último: ${esc(native.lastBackup() || 'ainda nenhum')}` : 'Backup automático desligado.') +
           button('Escolher pasta do backup automático', 'chooseFolder') +
           button('Testar aviso', 'testReminder')
         : '') +
       button(native ? 'Salvar uma cópia em…' : 'Baixar backup', 'export') +
-      '<label>Restaurar backup<input type="file" id="file" accept="application/json,.json"></label>',
+      '<label>Restaurar backup<input type="file" id="file" accept="application/json,.json"></label></div>',
     (d) => {
       const negative = d.balance.trim().startsWith('-');
       const cents = c.parseMoney(d.balance.trim().replace(/^-/, ''));
       if (cents == null) return 'Saldo inválido.';
+      let parsedFrom = '';
+      if (d.syncFromDate && d.syncFromDate.trim()) {
+        parsedFrom = c.parseDate(d.syncFromDate);
+        if (!parsedFrom) return BAD_DATE;
+      }
       state.initialBalance = negative ? -cents : cents;
+      if (!demo) {
+        syncMeta.serverUrl = (d.serverUrl || '').trim();
+        saveSyncMeta();
+        apiJson('/api/config', {
+          method: 'PUT',
+          body: JSON.stringify({
+            syncFromDate: parsedFrom,
+            autoImport: Boolean(d.autoImport),
+            importFutureInstallments: Boolean(d.importFutureInstallments),
+            ignoreInternalTransfers: Boolean(d.ignoreInternalTransfers),
+          }),
+        }).then((r) => { serverConfig = r.config; }).catch(() => {});
+      }
     },
   );
   $('#file').onchange = async (event) => {
@@ -593,7 +846,21 @@ function settingsForm() {
       if (!confirm('Substituir todos os dados atuais pelo backup?')) return;
       state = data;
       dialog.close();
-      save();
+      save({ skipRemote: true });
+      if (!demo) {
+        try {
+          const restored = await apiJson('/api/state/restore', {
+            method: 'POST',
+            body: JSON.stringify({ state, resetSyncFromDate: true }),
+          });
+          adoptServerPayload(restored);
+          syncNotice = 'Backup restaurado no servidor. Toque em ↻ para sincronizar o Open Finance a partir do último lançamento.';
+          render();
+        } catch {
+          syncMeta.dirty = true;
+          saveSyncMeta();
+        }
+      }
     } catch {
       form.querySelector('.error').textContent = 'Esse arquivo não é um backup válido.';
     }
@@ -640,6 +907,19 @@ const actions = {
     else window.print();
   },
   settings: settingsForm,
+  syncNow: () => syncWithServer({ triggerPluggy: pluggyConfigured }),
+  pluggySync: () => {
+    const rawFrom = form.elements?.syncFromDate?.value?.trim() || '';
+    const isoFrom = rawFrom ? c.parseDate(rawFrom) || '' : '';
+    dialog.close();
+    syncWithServer({ triggerPluggy: true, syncFromDate: isoFrom });
+  },
+  dismissNotice: () => { syncNotice = ''; render(); },
+  reviewImport: (id) => resolveReview(id, 'import'),
+  reviewLink: (id) => resolveReview(id, 'link'),
+  reviewBill: (id) => resolveReview(id, 'pay_bill'),
+  reviewInvoice: (id) => resolveReview(id, 'pay_invoice'),
+  reviewIgnore: (id) => resolveReview(id, 'ignore'),
   export: () => saveFile(backupName(), 'application/json', JSON.stringify(state)),
   chooseFolder: () => native.chooseFolder(),
   newTx: () => txForm(),
@@ -719,8 +999,28 @@ document.addEventListener('click', (event) => {
   try { event.target.showPicker(); } catch { /* o próprio toque já abre o calendário */ }
 });
 
+async function resolveReview(externalId, action) {
+  try {
+    const res = await apiJson(`/api/pluggy/review/${encodeURIComponent(externalId)}`, {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    });
+    adoptServerPayload(res);
+    render();
+    autoBackup();
+    scheduleReminders();
+  } catch (err) {
+    alert(`Erro ao processar revisão: ${err.message}`);
+  }
+}
+
 render();
+updateSyncButton();
 scheduleReminders();
+if (!demo) {
+  syncWithServer();
+  window.addEventListener('online', () => syncWithServer());
+}
 if (!native) navigator.serviceWorker?.register('sw.js');
 // Pede ao navegador para não apagar os dados quando faltar espaço.
 navigator.storage?.persist?.();
