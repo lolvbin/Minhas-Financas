@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#0f766e">
+  <meta name="theme-color" content="#0d1314">
   <title>Minhas Finanças</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icon-192.png">
@@ -11,21 +11,29 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <header>
-    <button data-act="month" data-n="-1" aria-label="Mês anterior">‹</button>
-    <h1 id="month"></h1>
-    <button data-act="month" data-n="1" aria-label="Próximo mês">›</button>
-    <button data-act="syncNow" id="syncBtn" class="sync-btn" aria-label="Sincronizar" title="Sincronizar com servidor">↻</button>
-    <button data-act="settings" class="gear" aria-label="Ajustes">⚙</button>
+  <header class="topbar">
+    <div id="topbar-left" class="topbar-left"></div>
+    <div class="topbar-right">
+      <div class="month-pill">
+        <button type="button" data-act="month" data-n="-1" aria-label="Mês anterior">‹</button>
+        <span id="month"></span>
+        <button type="button" data-act="month" data-n="1" aria-label="Próximo mês">›</button>
+      </div>
+      <button type="button" data-act="toggleTheme" id="themeBtn" class="icon-btn" aria-label="Alternar tema" title="Alternar tema claro/escuro"></button>
+      <button type="button" data-act="syncNow" id="syncBtn" class="icon-btn sync-btn" aria-label="Sincronizar" title="Sincronizar com servidor"></button>
+      <button type="button" data-act="settings" id="gearBtn" class="icon-btn" aria-label="Ajustes" title="Ajustes"></button>
+    </div>
   </header>
   <main id="view"></main>
-  <button id="fab" data-act="newTx" aria-label="Novo lançamento">+</button>
-  <nav>
-    <button data-tab="home">Início</button>
-    <button data-tab="list">Extrato</button>
-    <button data-tab="cards">Cartões</button>
-    <button data-tab="bills">Contas</button>
-    <button data-tab="goals">Metas</button>
+  <nav class="bottom-nav" aria-label="Navegação principal">
+    <div class="bottom-nav-inner">
+      <button type="button" data-tab="home" class="nav-item"><span class="nav-ic" data-ic="home"></span><span>Início</span></button>
+      <button type="button" data-tab="list" class="nav-item"><span class="nav-ic" data-ic="list"></span><span>Extrato</span></button>
+      <button type="button" data-act="newTx" class="nav-add" aria-label="Novo lançamento"><span class="nav-ic" data-ic="plus"></span></button>
+      <button type="button" data-tab="cards" class="nav-item"><span class="nav-ic" data-ic="cards"></span><span>Cartões</span></button>
+      <button type="button" data-tab="bills" class="nav-item"><span class="nav-ic" data-ic="bills"></span><span>Contas</span></button>
+      <button type="button" data-tab="goals" class="nav-item"><span class="nav-ic" data-ic="goals"></span><span>Metas</span></button>
+    </div>
   </nav>
   <dialog id="dialog"><form id="form"></form></dialog>
   <script type="module" src="app.js"></script>
