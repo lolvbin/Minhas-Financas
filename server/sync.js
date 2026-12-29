@@ -902,3 +902,87 @@ export function resolvePendingReviewItem({ db, externalId, action, edits = {} })
 
   throw new Error(`Ação inválida: ${action}`);
 }
+
+export function sumPluggyBankBalancesCents(bankMeta = {}) {
+  let totalCents = 0;
+  let accountCount = 0;
+  const breakdown = [];
+  for (const item of Object.values(bankMeta || {})) {
+    for (const acc of item.accounts || []) {
+      if (acc.type !== 'BANK') continue;
+      if (typeof acc.balance !== 'number' || Number.isNaN(acc.balance)) continue;
+      const cents = Math.round(acc.balance * 100);
+      totalCents += cents;
+      accountCount += 1;
+      breakdown.push({ bank: item.name, account: acc.name, subtype: acc.subtype, cents });
+    }
+  }
+  return { totalCents, accountCount, breakdown };
+}
+
+export function calibrateBalanceFromPluggy({ db }) {
+  const config = db.getConfig();
+  const { totalCents, accountCount, breakdown } = sumPluggyBankBalancesCents(config.bankMeta);
+  if (!accountCount) {
+    throw new Error('Nenhuma conta bancária sincronizada ainda. Sincronize com o Open Finance primeiro.');
+  }
+  const { state } = db.getState();
+  const currentBalance = core.accountBalance(state);
+  const delta = totalCents - currentBalance;
+  state.initialBalance += delta;
+  const saved = db.saveState(state);
+  return {
+    targetBalanceCents: totalCents,
+    previousBalanceCents: currentBalance,
+    newInitialBalanceCents: saved.state.initialBalance,
+    breakdown,
+    state: saved.state,
+    revision: saved.revision,
+    pendingReviews: db.getPendingReviews(),
+    config: db.getConfig(),
+  };
+}
+
+export async function cleanResyncFromPluggy({
+  db,
+  pluggy,
+  syncFromDate = '2026-12-01',
+  preserveUnlinkedCards = false,
+  calibrateBalance = true,
+}) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(syncFromDate)) {
+    throw new Error('Data de início inválida. Use o formato AAAA-MM-DD.');
+  }
+  const { state } = db.getState();
+  const unlinkedCardIds = preserveUnlinkedCards
+    ? new Set(state.cards.filter((c) => !c.pluggyAccountId).map((c) => c.id))
+    : new Set();
+
+  state.transactions = preserveUnlinkedCards
+    ? state.transactions.filter((t) => t.cardId && unlinkedCardIds.has(t.cardId))
+    : [];
+  state.paidInvoices = {};
+  state.initialBalance = 0;
+
+  db.saveState(state);
+  db.clearAllPluggyHistory();
+  db.setConfig({ syncFromDate });
+
+  const synced = await runPluggySync({ db, pluggy, overrideFromDate: syncFromDate });
+  if (calibrateBalance) {
+    const { accountCount } = sumPluggyBankBalancesCents(synced.config.bankMeta);
+    if (accountCount > 0) {
+      const calibrated = calibrateBalanceFromPluggy({ db });
+      return {
+        ...synced,
+        state: calibrated.state,
+        revision: calibrated.revision,
+        calibrated: {
+          targetBalanceCents: calibrated.targetBalanceCents,
+          breakdown: calibrated.breakdown,
+        },
+      };
+    }
+  }
+  return synced;
+}

@@ -787,7 +787,12 @@ function settingsForm() {
   const sign = state.initialBalance < 0 ? '-' : '';
   const cfg = serverConfig || { autoImport: true, importFutureInstallments: true, ignoreInternalTransfers: true, syncFromDate: '' };
   const banksHtml = Object.values(cfg.bankMeta || {})
-    .map((b) => `<div class="muted">${esc(b.name)}: ${b.status === 'UPDATED' ? 'conectado' : esc(b.status || 'aguardando')}</div>`)
+    .map((b) => {
+      const bankAccs = (b.accounts || []).filter((a) => a.type === 'BANK' && typeof a.balance === 'number');
+      const balSum = bankAccs.reduce((acc, a) => acc + Math.round(a.balance * 100), 0);
+      const balText = bankAccs.length ? ` · conta ${money(balSum)}` : '';
+      return `<div class="muted">${esc(b.name)}: ${b.status === 'UPDATED' ? 'conectado' : esc(b.status || 'aguardando')}${balText}</div>`;
+    })
     .join('');
   const syncBlock = demo
     ? ''
@@ -801,6 +806,8 @@ function settingsForm() {
         <label><input type="checkbox" name="importFutureInstallments" ${cfg.importFutureInstallments !== false ? 'checked' : ''}>Importar parcelas futuras do cartão</label>
         <label><input type="checkbox" name="ignoreInternalTransfers" ${cfg.ignoreInternalTransfers !== false ? 'checked' : ''}>Ignorar transferências entre seus próprios bancos</label>
         ${button('Sincronizar bancos agora (Open Finance)', 'pluggySync', '', 'btn wide')}
+        ${button('Calibrar saldo com os bancos', 'calibrateBalance', '', 'btn ghost wide')}
+        ${button('Recomeçar limpo do Open Finance', 'cleanResync', '', 'btn ghost wide')}
       </div>`;
 
   openForm(
@@ -913,6 +920,42 @@ const actions = {
     const isoFrom = rawFrom ? c.parseDate(rawFrom) || '' : '';
     dialog.close();
     syncWithServer({ triggerPluggy: true, syncFromDate: isoFrom });
+  },
+  calibrateBalance: async () => {
+    dialog.close();
+    try {
+      const res = await apiJson('/api/pluggy/calibrate-balance', { method: 'POST', body: '{}' });
+      adoptServerPayload(res);
+      syncNotice = `Saldo calibrado com os bancos: ${money(res.targetBalanceCents)}.`;
+      render();
+    } catch (err) {
+      alert(`Não consegui calibrar: ${err.message}`);
+    }
+  },
+  cleanResync: async () => {
+    const rawFrom = form.elements?.syncFromDate?.value?.trim() || '';
+    const isoFrom = (rawFrom ? c.parseDate(rawFrom) : '') || serverConfig?.syncFromDate || '2026-12-01';
+    if (!confirm(`Limpar lançamentos e faturas pagas anteriores e reimportar tudo limpo do Open Finance a partir de ${day(isoFrom)}? (Seus cartões, contas fixas, orçamentos e metas serão mantidos.)`)) return;
+    dialog.close();
+    syncStatus = 'busy';
+    updateSyncButton();
+    try {
+      const res = await apiJson('/api/pluggy/clean-resync', {
+        method: 'POST',
+        body: JSON.stringify({ syncFromDate: isoFrom, calibrateBalance: true }),
+      });
+      adoptServerPayload(res);
+      const s = res.summary || {};
+      const bal = res.calibrated ? ` · saldo calibrado em ${money(res.calibrated.targetBalanceCents)}` : '';
+      syncNotice = `Recomeço limpo concluído (${day(isoFrom)}): ${s.imported || 0} importado(s), ${s.review || 0} para revisar${bal}.`;
+      syncStatus = 'online';
+      updateSyncButton();
+      render();
+    } catch (err) {
+      syncStatus = 'offline';
+      updateSyncButton();
+      alert(`Erro ao recomeçar limpo: ${err.message}`);
+    }
   },
   dismissNotice: () => { syncNotice = ''; render(); },
   reviewImport: (id) => resolveReview(id, 'import'),

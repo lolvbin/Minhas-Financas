@@ -254,6 +254,11 @@ export function openDb(dbPath = process.env.DB_PATH || '/data/financas.db') {
       db.prepare('DELETE FROM pending_review').run();
     },
 
+    clearAllPluggyHistory() {
+      db.prepare('DELETE FROM pending_review').run();
+      db.prepare('DELETE FROM pluggy_seen').run();
+    },
+
     recordSyncRun({ startedAt, finishedAt, status, imported = 0, review = 0, skipped = 0, updatedCards = 0, error = null }) {
       db.prepare(`
         INSERT INTO sync_runs (started_at, finished_at, status, imported_count, review_count, skipped_count, updated_cards, error)

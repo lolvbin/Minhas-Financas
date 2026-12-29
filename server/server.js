@@ -4,7 +4,13 @@ import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb } from './db.js';
 import { createPluggyClient } from './pluggy.js';
-import { mergeOfflineClientState, resolvePendingReviewItem, runPluggySync } from './sync.js';
+import {
+  calibrateBalanceFromPluggy,
+  cleanResyncFromPluggy,
+  mergeOfflineClientState,
+  resolvePendingReviewItem,
+  runPluggySync,
+} from './sync.js';
 
 const __dirname = resolve(fileURLToPath(new URL('.', import.meta.url)));
 const PUBLIC_DIR = resolve(__dirname, '..');
@@ -203,6 +209,32 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const result = await triggerSync(typeof body.syncFromDate === 'string' ? body.syncFromDate : '');
       sendJson(res, 200, result);
+      return;
+    }
+
+    if (pathname === '/api/pluggy/calibrate-balance' && req.method === 'POST') {
+      const result = calibrateBalanceFromPluggy({ db });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (pathname === '/api/pluggy/clean-resync' && req.method === 'POST') {
+      if (!pluggy.isConfigured()) throw new Error('Pluggy não configurado neste servidor.');
+      if (syncInProgress) throw new Error('Sincronização já está em andamento.');
+      const body = await readJsonBody(req);
+      syncInProgress = true;
+      try {
+        const result = await cleanResyncFromPluggy({
+          db,
+          pluggy,
+          syncFromDate: typeof body.syncFromDate === 'string' && body.syncFromDate ? body.syncFromDate : '2026-12-01',
+          preserveUnlinkedCards: Boolean(body.preserveUnlinkedCards),
+          calibrateBalance: body.calibrateBalance !== false,
+        });
+        sendJson(res, 200, result);
+      } finally {
+        syncInProgress = false;
+      }
       return;
     }
 

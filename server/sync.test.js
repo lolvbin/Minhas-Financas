@@ -6,7 +6,10 @@ import {
   mergeOfflineClientState,
   resolvePendingReviewItem,
   mapCategory,
+  calibrateBalanceFromPluggy,
+  cleanResyncFromPluggy,
 } from './sync.js';
+import * as core from '../core.js';
 
 function makeMockPluggy({ items, accountsByItemId, txsByAccountId }) {
   return {
@@ -314,6 +317,53 @@ test('fingerprint prevents duplicate when PENDING installment changes UUID upon 
   assert.equal(r2.summary.imported, 0);
   assert.equal(r2.summary.skipped, 1);
   assert.equal(r2.state.transactions.length, 1);
+
+  db.close();
+});
+
+test('cleanResyncFromPluggy keeps cards/bills/goals, resets old transactions, and calibrates balance to real banks', async () => {
+  const db = openDb(':memory:');
+  const { state } = db.getState();
+  state.initialBalance = 999999;
+  state.cards.push({ id: 'c-nu', name: 'Nubank', closingDay: 6, dueDay: 14, limit: 170000 });
+  state.bills.push({ id: 'b-1', name: 'Internet', cents: 10000, dueDay: 10, category: 'Casa', start: '2026-12', recurring: true, method: 'manual' });
+  state.goals.push({ id: 'g-1', name: 'Reserva', target: 500000, saved: 100000 });
+  state.transactions.push({ id: 'old-manual', type: 'expense', cents: 5000, description: 'Antigo', category: 'Outros', date: '2026-10-01' });
+  state.paidInvoices['c-nu|2026-11'] = [{ cents: 50000, date: '2026-11-14' }];
+  db.saveState(state);
+
+  const pluggy = makeMockPluggy({
+    items: [
+      { name: 'Itau', id: 'item-itau' },
+      { name: 'Mercado Pago', id: 'item-mp' },
+    ],
+    accountsByItemId: {
+      'item-itau': [{ id: 'acc-itau', type: 'BANK', subtype: 'CHECKING_ACCOUNT', name: 'itau', balance: -1592.51 }],
+      'item-mp': [{ id: 'acc-mp', type: 'BANK', subtype: 'CHECKING_ACCOUNT', name: 'MP', balance: 2993.04 }],
+    },
+    txsByAccountId: {
+      'acc-itau': [
+        { id: 'new-1', date: '2026-12-10', type: 'DEBIT', amount: -50, status: 'POSTED', category: 'Groceries', description: 'MERCADO' },
+      ],
+      'acc-mp': [
+        { id: 'new-2', date: '2026-12-20', type: 'CREDIT', amount: 300, status: 'POSTED', category: 'Salary', description: 'EXTRA' },
+      ],
+    },
+  });
+
+  const res = await cleanResyncFromPluggy({ db, pluggy, syncFromDate: '2026-12-01', calibrateBalance: true });
+  assert.equal(res.state.cards.length, 1);
+  assert.equal(res.state.bills.length, 1);
+  assert.equal(res.state.goals.length, 1);
+  assert.equal(Object.keys(res.state.paidInvoices).length, 0);
+  assert.equal(res.state.transactions.length, 2);
+  // Real bank sum: -1592.51 + 2993.04 = +1400.53 (140053 cents)
+  assert.equal(core.accountBalance(res.state), 140053);
+
+  // Calling calibrateBalanceFromPluggy directly stays exact
+  const cal = calibrateBalanceFromPluggy({ db });
+  assert.equal(cal.targetBalanceCents, 140053);
+  assert.equal(core.accountBalance(cal.state), 140053);
 
   db.close();
 });
