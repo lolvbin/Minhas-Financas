@@ -745,6 +745,7 @@ function billForm(bill) {
       const cents = c.parseMoney(d.value);
       if (!cents) return BAD_VALUE;
       const item = { id: old.id || uid(), name: d.name.trim(), cents, dueDay: Number(d.dueDay), category: d.category, start: d.start, recurring: !!d.recurring, notify: !!d.notify };
+      if (old.pluggyOverdraftAccountId) item.pluggyOverdraftAccountId = old.pluggyOverdraftAccountId;
       if (d.method.startsWith('card:')) Object.assign(item, { method: 'card', cardId: d.method.slice(5) });
       else item.method = d.method;
       upsert(state.bills, item);

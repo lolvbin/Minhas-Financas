@@ -475,6 +475,7 @@ export async function runPluggySync({ db, pluggy, overrideFromDate = '' }) {
   }
 
   const { cardMap, updatedCards } = reconcileCards(state, accountsByItem, config);
+  const updatedOverdrafts = reconcileOverdraftBills(state, bankMeta);
 
   const bankEntries = [];
   const cardEntries = [];
@@ -671,7 +672,7 @@ export async function runPluggySync({ db, pluggy, overrideFromDate = '' }) {
   }
 
   const finishedAt = new Date().toISOString();
-  const saved = imported > 0 || updatedCards > 0 ? db.saveState(state) : db.getState();
+  const saved = imported > 0 || updatedCards > 0 || updatedOverdrafts > 0 ? db.saveState(state) : db.getState();
 
   const summary = { fromDate, imported, review, skipped, updatedCards, finishedAt };
   const nextConfig = db.setConfig({
@@ -939,38 +940,94 @@ export function resolvePendingReviewItem({ db, externalId, action, edits = {} })
 }
 
 export function sumPluggyBankBalancesCents(bankMeta = {}) {
+  let positiveCents = 0;
   let totalCents = 0;
   let accountCount = 0;
   const breakdown = [];
+  const overdrafts = [];
   for (const item of Object.values(bankMeta || {})) {
     for (const acc of item.accounts || []) {
       if (acc.type !== 'BANK') continue;
       if (typeof acc.balance !== 'number' || Number.isNaN(acc.balance)) continue;
       const cents = Math.round(acc.balance * 100);
       totalCents += cents;
+      if (cents > 0) positiveCents += cents;
+      if (cents < 0) {
+        overdrafts.push({
+          accountId: acc.id,
+          bank: item.name,
+          account: acc.name,
+          cents: Math.abs(cents),
+        });
+      }
       accountCount += 1;
       breakdown.push({ bank: item.name, account: acc.name, subtype: acc.subtype, cents });
     }
   }
-  return { totalCents, accountCount, breakdown };
+  return { totalCents: positiveCents, netTotalCents: totalCents, positiveCents, accountCount, breakdown, overdrafts };
+}
+
+export function reconcileOverdraftBills(state, bankMeta = {}) {
+  const { overdrafts } = sumPluggyBankBalancesCents(bankMeta);
+  const currentMonth = core.today().slice(0, 7);
+  const activeIds = new Set();
+  let changed = 0;
+
+  for (const od of overdrafts) {
+    activeIds.add(od.accountId);
+    const existing = state.bills.find((b) => b.pluggyOverdraftAccountId === od.accountId);
+    if (existing) {
+      if (existing.cents !== od.cents) {
+        existing.cents = od.cents;
+        changed += 1;
+      }
+    } else {
+      state.bills.push({
+        id: uid(),
+        name: `Limite extra conta ${od.bank}`,
+        cents: od.cents,
+        dueDay: 31,
+        category: 'Outros',
+        start: currentMonth,
+        recurring: false,
+        notify: false,
+        method: 'manual',
+        pluggyOverdraftAccountId: od.accountId,
+      });
+      changed += 1;
+    }
+  }
+
+  // Remove unpaid auto-generated overdraft bills once the bank balance is no longer negative.
+  const beforeLen = state.bills.length;
+  state.bills = state.bills.filter((b) => {
+    if (!b.pluggyOverdraftAccountId || activeIds.has(b.pluggyOverdraftAccountId)) return true;
+    const paid = state.transactions.some((t) => t.billId === b.id);
+    return paid;
+  });
+  if (state.bills.length !== beforeLen) changed += 1;
+
+  return changed;
 }
 
 export function calibrateBalanceFromPluggy({ db }) {
   const config = db.getConfig();
-  const { totalCents, accountCount, breakdown } = sumPluggyBankBalancesCents(config.bankMeta);
+  const { positiveCents, accountCount, breakdown, overdrafts } = sumPluggyBankBalancesCents(config.bankMeta);
   if (!accountCount) {
     throw new Error('Nenhuma conta bancária sincronizada ainda. Sincronize com o Open Finance primeiro.');
   }
   const { state } = db.getState();
+  reconcileOverdraftBills(state, config.bankMeta);
   const currentBalance = core.accountBalance(state);
-  const delta = totalCents - currentBalance;
+  const delta = positiveCents - currentBalance;
   state.initialBalance += delta;
   const saved = db.saveState(state);
   return {
-    targetBalanceCents: totalCents,
+    targetBalanceCents: positiveCents,
     previousBalanceCents: currentBalance,
     newInitialBalanceCents: saved.state.initialBalance,
     breakdown,
+    overdrafts,
     state: saved.state,
     revision: saved.revision,
     pendingReviews: db.getPendingReviews(),

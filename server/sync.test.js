@@ -353,17 +353,21 @@ test('cleanResyncFromPluggy keeps cards/bills/goals, resets old transactions, an
 
   const res = await cleanResyncFromPluggy({ db, pluggy, syncFromDate: '2026-12-01', calibrateBalance: true });
   assert.equal(res.state.cards.length, 1);
-  assert.equal(res.state.bills.length, 1);
+  // Original bill (Internet) + automatic overdraft bill for negative Itau account!
+  assert.equal(res.state.bills.length, 2);
+  const odBill = res.state.bills.find((b) => b.pluggyOverdraftAccountId === 'acc-itau');
+  assert.ok(odBill);
+  assert.equal(odBill.cents, 159251);
   assert.equal(res.state.goals.length, 1);
   assert.equal(Object.keys(res.state.paidInvoices).length, 0);
   assert.equal(res.state.transactions.length, 2);
-  // Real bank sum: -1592.51 + 2993.04 = +1400.53 (140053 cents)
-  assert.equal(core.accountBalance(res.state), 140053);
+  // Positive cash balance only: Mercado Pago R$ 2.993,04 (299304 cents); negative Itau stays in bills!
+  assert.equal(core.accountBalance(res.state), 299304);
 
   // Calling calibrateBalanceFromPluggy directly stays exact
   const cal = calibrateBalanceFromPluggy({ db });
-  assert.equal(cal.targetBalanceCents, 140053);
-  assert.equal(core.accountBalance(cal.state), 140053);
+  assert.equal(cal.targetBalanceCents, 299304);
+  assert.equal(core.accountBalance(cal.state), 299304);
 
   db.close();
 });
