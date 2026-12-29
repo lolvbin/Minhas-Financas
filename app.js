@@ -498,8 +498,8 @@ function renderStatementRows() {
 
   const strip = `<div class="summary-strip">
     <div class="summary-mini"><div class="muted">Entrou</div><div class="val good">${money(inSum)}</div></div>
-    <div class="summary-mini"><div class="muted">Saiu conta</div><div class="val">${money(outSum)}</div></div>
-    <div class="summary-mini"><div class="muted">No crédito</div><div class="val">${money(cardSum)}</div></div>
+    <div class="summary-mini"><div class="muted">Saiu conta</div><div class="val out">${money(outSum)}</div></div>
+    <div class="summary-mini"><div class="muted">No crédito</div><div class="val out">${money(cardSum)}</div></div>
   </div>`;
 
   const blocks = days.slice(0, filter.days).map((date) => {
@@ -551,11 +551,11 @@ const screens = {
       </div>
       <div class="kpi-card">
         <div class="kpi-top"><span class="kpi-label">Despesas</span><span class="kpi-ic bad">${ICONS.trendDown}</span></div>
-        <div class="kpi-val">${money(s.expense)}</div>
+        <div class="kpi-val out">${money(s.expense)}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-top"><span class="kpi-label">Contas a pagar</span><span class="kpi-ic">${ICONS.calendar}</span></div>
-        <div class="kpi-val">${money(s.pendingBills)}</div>
+        <div class="kpi-val ${s.pendingBills > 0 ? 'out' : ''}">${money(s.pendingBills)}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-top"><span class="kpi-label">Sobra prevista</span><span class="kpi-ic accent">${ICONS.wallet}</span></div>
@@ -656,7 +656,7 @@ const screens = {
           <div class="cc-metrics">
             <div class="cc-metric-box">
               <div class="muted">Fatura atual</div>
-              <div class="cc-metric-val">${money(inv.total)}</div>
+              <div class="cc-metric-val ${inv.open ? 'out' : ''}">${money(inv.total)}</div>
               <div class="muted">Vence ${day(inv.due)} ${statusPill}</div>
             </div>
             <div class="cc-metric-box">
