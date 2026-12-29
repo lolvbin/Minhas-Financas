@@ -367,3 +367,37 @@ test('cleanResyncFromPluggy keeps cards/bills/goals, resets old transactions, an
 
   db.close();
 });
+
+test('billId locks closing-day installments and late fees to the closed bill month instead of spilling into next month', async () => {
+  const db = openDb(':memory:');
+  const { state } = db.getState();
+  state.cards.push({ id: 'c-mp', name: 'Mercado Pago', closingDay: 12, dueDay: 17, limit: 460000, pluggyAccountId: 'acc-mp-card' });
+  db.saveState(state);
+  db.setConfig({ syncFromDate: '2026-12-01', autoImport: true });
+
+  const pluggy = makeMockPluggy({
+    items: [{ name: 'Mercado Pago', id: 'item-mp' }],
+    accountsByItemId: {
+      'item-mp': [{ id: 'acc-mp-card', type: 'CREDIT', subtype: 'CREDIT_CARD', name: 'Mercado Pago', creditData: { creditLimit: 4600, balanceDueDate: '2026-12-17' } }],
+    },
+    txsByAccountId: {
+      'acc-mp-card': [
+        { id: 'dec-1', date: '2026-12-01', type: 'DEBIT', amount: 12.99, status: 'POSTED', category: 'Insurance', description: 'Seguro', creditCardMetadata: { billId: 'bill-dec' } },
+        { id: 'dec-2', date: '2026-12-12', type: 'DEBIT', amount: 516.61, status: 'POSTED', category: 'Shopping', description: 'Parcela 5/6', creditCardMetadata: { billId: 'bill-dec', installmentNumber: 5, totalInstallments: 6 } },
+        { id: 'dec-3', date: '2026-12-13', type: 'DEBIT', amount: 78.44, status: 'POSTED', category: 'Interests charged', description: 'Juros', creditCardMetadata: { billId: 'bill-dec' } },
+        { id: 'jan-1', date: '2026-12-14', type: 'DEBIT', amount: 16.9, status: 'PENDING', category: 'Internet', description: 'YouTube' },
+        { id: 'jan-2', date: '2027-01-07', type: 'DEBIT', amount: 516.61, status: 'PENDING', category: 'Shopping', description: 'Parcela 6/6', creditCardMetadata: { installmentNumber: 6, totalInstallments: 6 } },
+      ],
+    },
+  });
+
+  const res = await runPluggySync({ db, pluggy });
+  const card = res.state.cards[0];
+  const decInv = core.invoice(res.state, card, '2026-12');
+  const janInv = core.invoice(res.state, card, '2027-01');
+
+  assert.equal(decInv.total, 1299 + 51661 + 7844);
+  assert.equal(janInv.total, 1690 + 51661);
+
+  db.close();
+});

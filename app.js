@@ -613,6 +613,7 @@ function txForm(tx) {
       if (old.externalId) item.externalId = old.externalId;
       if (old.source) item.source = old.source;
       if (old.bankName) item.bankName = old.bankName;
+      if (old.invoiceMonth && cardId === old.cardId) item.invoiceMonth = old.invoiceMonth;
       if (cardId) Object.assign(item, { cardId, installments: data.type === 'refund' ? 1 : Number(data.installments) });
       if (old.billId) Object.assign(item, { billId: old.billId, billMonth: old.billMonth });
       upsert(state.transactions, item);

@@ -70,7 +70,7 @@ export function entriesForMonth(state, month) {
       if (tx.date.startsWith(month)) out.push({ tx, cents: tx.cents });
       continue;
     }
-    const first = invoiceMonth(tx.date, card);
+    const first = tx.invoiceMonth || invoiceMonth(tx.date, card);
     parts(tx).forEach((cents, i, all) => {
       if (addMonths(first, i) === month) out.push({ tx, cents, part: i + 1, of: all.length });
     });
@@ -158,7 +158,7 @@ export function openInvoices(state) {
     const months = new Set();
     for (const tx of state.transactions) {
       if (tx.cardId !== card.id) continue;
-      const first = invoiceMonth(tx.date, card);
+      const first = tx.invoiceMonth || invoiceMonth(tx.date, card);
       parts(tx).forEach((_, i) => months.add(addMonths(first, i)));
     }
     for (const month of months) {

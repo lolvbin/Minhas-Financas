@@ -306,7 +306,33 @@ export function findBestInvoiceKeyForPayment(state, cardId, date, cents) {
   return { alreadyPaid: false, key: core.invoiceKey(cardId, date.slice(0, 7)) };
 }
 
-export function mapPluggyTransaction(rawTx, account, bankName, cardMap) {
+export function inferBillInvoiceMonths(cardTxs, card) {
+  const byBill = new Map();
+  for (const tx of cardTxs) {
+    const billId = tx.creditCardMetadata?.billId;
+    if (!billId) continue;
+    if (!byBill.has(billId)) byBill.set(billId, []);
+    byBill.get(billId).push(tx);
+  }
+  const billMonthMap = new Map();
+  for (const [billId, group] of byBill.entries()) {
+    const nonPayments = group.filter((t) => !(t.type === 'CREDIT' && isCardInvoicePayment(t)));
+    const source = nonPayments.length ? nonPayments : group;
+    const dates = source.map((t) => String(t.date || '').slice(0, 10)).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
+    if (!dates.length) continue;
+    let refDate = dates[0];
+    // Closing-day installments/fees on a closed bill (billId != null) often land on closingDay..closingDay+2;
+    // shift back so they stay in the closed bill instead of spilling into next month.
+    const dayNum = Number(refDate.slice(8, 10));
+    if (dayNum >= card.closingDay && dayNum <= card.closingDay + 2) {
+      refDate = core.addDays(refDate, -3);
+    }
+    billMonthMap.set(billId, core.invoiceMonth(refDate, card));
+  }
+  return billMonthMap;
+}
+
+export function mapPluggyTransaction(rawTx, account, bankName, cardMap, billMonthMap = null) {
   const date = String(rawTx.date || '').slice(0, 10);
   const cents = Math.round(Math.abs(Number(rawTx.amount || 0)) * 100);
   if (!cents || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
@@ -343,6 +369,10 @@ export function mapPluggyTransaction(rawTx, account, bankName, cardMap) {
     // Pluggy v2 delivers each installment as its own transaction; always store installments: 1 so core.js does not split twice.
     mapped.cardId = cardId;
     mapped.installments = 1;
+    const billId = rawTx.creditCardMetadata?.billId;
+    if (billId && billMonthMap?.has(billId)) {
+      mapped.invoiceMonth = billMonthMap.get(billId);
+    }
   }
 
   return mapped;
@@ -449,10 +479,15 @@ export async function runPluggySync({ db, pluggy, overrideFromDate = '' }) {
   const bankEntries = [];
   const cardEntries = [];
   const cardPayments = [];
+  const billMonthByAccount = new Map();
 
   for (const { bankName, accounts } of accountsByItem) {
     for (const acc of accounts) {
       const txs = await pluggy.getTransactions(acc.id, { fromDate });
+      if (acc.type === 'CREDIT') {
+        const card = state.cards.find((c) => c.id === cardMap[acc.id]);
+        if (card) billMonthByAccount.set(acc.id, inferBillInvoiceMonths(txs, card));
+      }
       for (const rawTx of txs) {
         const isoDate = String(rawTx.date || '').slice(0, 10);
         if (!isoDate || isoDate < fromDate) continue;
@@ -549,7 +584,7 @@ export async function runPluggySync({ db, pluggy, overrideFromDate = '' }) {
       continue;
     }
 
-    const mapped = mapPluggyTransaction(rawTx, account, bankName, cardMap);
+    const mapped = mapPluggyTransaction(rawTx, account, bankName, cardMap, billMonthByAccount.get(account.id));
     if (!mapped) {
       skipped += 1;
       continue;
