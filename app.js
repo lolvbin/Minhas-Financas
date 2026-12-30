@@ -1,4 +1,12 @@
 import * as c from './core.js';
+import { createPluggyClient, parsePluggyItems } from './pluggy.js';
+import { createLocalStore } from './local-store.js';
+import {
+  calibrateBalanceFromPluggy,
+  cleanResyncFromPluggy,
+  resolvePendingReviewItem,
+  runPluggySync,
+} from './sync-engine.js';
 
 const KEY = 'financas';
 const SYNC_KEY = 'financas_sync';
@@ -79,10 +87,12 @@ const filter = { type: 'all', from: '', to: '', days: 10, q: '', showPeriod: fal
 let cardId = '';
 
 const emptyDeleted = () => ({ transactions: [], cards: [], bills: [], goals: [] });
-const defaultServerUrl = () =>
-  window.Android || location.hostname === 'app.local' || !location.protocol.startsWith('http')
-    ? 'http://100.96.172.97:3003'
-    : '';
+const isWebServerOrigin = () =>
+  location.protocol.startsWith('http') && location.hostname !== 'app.local' && !location.hostname.endsWith('.github.io');
+const defaultServerUrl = () => window.DEFAULT_SERVER_URL || '';
+const defaultSyncMode = () => (isWebServerOrigin() || window.DEFAULT_SERVER_URL ? 'server' : 'manual');
+const localDb = createLocalStore();
+
 let syncMeta = loadSyncMeta();
 let pendingReviews = [];
 let serverConfig = null;
@@ -90,6 +100,17 @@ let pluggyConfigured = false;
 let syncStatus = 'idle';
 let syncNotice = '';
 let syncTimer = null;
+
+function isDirectMode() { return syncMeta.mode === 'direct'; }
+function isServerMode() { return syncMeta.mode === 'server'; }
+function buildDirectPluggy() {
+  const dp = syncMeta.directPluggy || {};
+  return createPluggyClient({
+    clientId: (dp.clientId || '').trim(),
+    clientSecret: (dp.clientSecret || '').trim(),
+    items: parsePluggyItems(dp.itemsText || ''),
+  });
+}
 
 function currentTheme() {
   const saved = localStorage.getItem(THEME_KEY);
@@ -116,8 +137,20 @@ function loadSyncMeta() {
   try {
     const raw = JSON.parse(localStorage.getItem(SYNC_KEY) || 'null');
     if (raw && typeof raw === 'object') {
+      const mode = ['manual', 'direct', 'server'].includes(raw.mode)
+        ? raw.mode
+        : raw.serverUrl || isWebServerOrigin() || window.DEFAULT_SERVER_URL
+        ? 'server'
+        : 'manual';
       return {
+        mode,
+        userName: typeof raw.userName === 'string' ? raw.userName : '',
         serverUrl: typeof raw.serverUrl === 'string' ? raw.serverUrl : defaultServerUrl(),
+        directPluggy: {
+          clientId: raw.directPluggy?.clientId || '',
+          clientSecret: raw.directPluggy?.clientSecret || '',
+          itemsText: raw.directPluggy?.itemsText || '',
+        },
         revision: Number(raw.revision || 0),
         dirty: Boolean(raw.dirty),
         deletedIds: { ...emptyDeleted(), ...(raw.deletedIds || {}) },
@@ -125,7 +158,16 @@ function loadSyncMeta() {
       };
     }
   } catch { /* ignora meta corrompida */ }
-  return { serverUrl: defaultServerUrl(), revision: 0, dirty: false, deletedIds: emptyDeleted(), lastSyncedAt: '' };
+  return {
+    mode: defaultSyncMode(),
+    userName: '',
+    serverUrl: defaultServerUrl(),
+    directPluggy: { clientId: '', clientSecret: '', itemsText: '' },
+    revision: 0,
+    dirty: false,
+    deletedIds: emptyDeleted(),
+    lastSyncedAt: '',
+  };
 }
 
 function saveSyncMeta() {
@@ -140,14 +182,17 @@ function apiBase() {
 function updateSyncButton() {
   const btn = $('#syncBtn');
   if (!btn) return;
-  btn.hidden = demo;
+  btn.hidden = demo || syncMeta.mode === 'manual';
   btn.classList.remove('online', 'offline', 'dirty', 'busy');
   if (syncStatus === 'busy') btn.classList.add('busy');
+  else if (isDirectMode()) btn.classList.add(buildDirectPluggy().isConfigured() ? 'online' : 'offline');
   else if (syncStatus === 'offline') btn.classList.add(syncMeta.dirty ? 'dirty' : 'offline');
   else if (syncMeta.dirty) btn.classList.add('dirty');
   else if (syncStatus === 'online') btn.classList.add('online');
   btn.title = syncStatus === 'busy'
     ? 'Sincronizando…'
+    : isDirectMode()
+    ? 'Sincronizar Open Finance direto no aparelho'
     : syncStatus === 'offline'
     ? (syncMeta.dirty ? 'Servidor offline · alterações salvas localmente' : 'Servidor offline')
     : 'Sincronizar com servidor e Open Finance';
@@ -167,7 +212,7 @@ function save({ skipRemote = false } = {}) {
   render();
   autoBackup();
   scheduleReminders();
-  if (!skipRemote && !demo) {
+  if (!skipRemote && !demo && isServerMode()) {
     syncMeta.dirty = true;
     saveSyncMeta();
     scheduleServerSync();
@@ -175,7 +220,7 @@ function save({ skipRemote = false } = {}) {
 }
 
 function scheduleServerSync(delay = 500) {
-  if (demo) return;
+  if (demo || !isServerMode()) return;
   clearTimeout(syncTimer);
   syncTimer = setTimeout(() => { syncWithServer(); }, delay);
 }
@@ -205,8 +250,68 @@ function adoptServerPayload(data) {
   saveSyncMeta();
 }
 
-async function syncWithServer({ triggerPluggy = false, syncFromDate = '' } = {}) {
+async function syncDirectPluggy({ syncFromDate = '', silent = false } = {}) {
   if (demo || syncStatus === 'busy') return false;
+  const pluggy = buildDirectPluggy();
+  serverConfig = localDb.getConfig();
+  pendingReviews = localDb.getPendingReviews();
+  pluggyConfigured = pluggy.isConfigured();
+  if (!pluggyConfigured) {
+    syncStatus = 'offline';
+    updateSyncButton();
+    if (!silent) {
+      syncNotice = 'Preencha Client ID, Client Secret e os bancos em ⚙ para sincronizar direto no aparelho.';
+      render();
+    }
+    return false;
+  }
+  syncStatus = 'busy';
+  updateSyncButton();
+  try {
+    const res = await runPluggySync({ db: localDb, pluggy, overrideFromDate: syncFromDate });
+    state = c.readBackup(JSON.stringify(res.state));
+    pendingReviews = res.pendingReviews;
+    serverConfig = res.config;
+    syncMeta.lastSyncedAt = new Date().toISOString();
+    saveSyncMeta();
+    if (!silent) {
+      const s = res.summary || {};
+      syncNotice = `Open Finance (direto) sincronizado: ${s.imported || 0} importado(s), ${s.review || 0} para revisar, ${s.skipped || 0} já processado(s).`;
+    }
+    syncStatus = 'online';
+    updateSyncButton();
+    render();
+    autoBackup();
+    scheduleReminders();
+    return true;
+  } catch (err) {
+    syncStatus = 'offline';
+    updateSyncButton();
+    if (!silent) {
+      syncNotice = `Erro ao sincronizar com a Pluggy: ${err.message}`;
+      render();
+    }
+    return false;
+  }
+}
+
+async function syncWithServer({ triggerPluggy = false, syncFromDate = '' } = {}) {
+  if (demo || syncStatus === 'busy' || syncMeta.mode === 'manual') return false;
+  if (isDirectMode()) {
+    if (triggerPluggy) return syncDirectPluggy({ syncFromDate, silent: false });
+    serverConfig = localDb.getConfig();
+    pendingReviews = localDb.getPendingReviews();
+    pluggyConfigured = buildDirectPluggy().isConfigured();
+    syncStatus = pluggyConfigured ? 'online' : 'offline';
+    updateSyncButton();
+    render();
+    // Auto-sync diário (24h) ao abrir o app no modo direto sem servidor
+    const lastMs = serverConfig.lastSyncAt ? Date.parse(serverConfig.lastSyncAt) : 0;
+    if (pluggyConfigured && (!lastMs || Date.now() - lastMs > 23 * 60 * 60 * 1000)) {
+      return syncDirectPluggy({ silent: true });
+    }
+    return true;
+  }
   syncStatus = 'busy';
   updateSyncButton();
   try {
@@ -530,7 +635,11 @@ const screens = {
       ? section('Backup automático', nothing('Escolha uma pasta do celular para guardar cópias dos seus dados.') + button('Escolher pasta', 'chooseFolder', '', 'btn wide'))
       : '';
 
-    const heroBadge = syncStatus === 'online'
+    const heroBadge = syncMeta.mode === 'manual'
+      ? '<span class="pill-badge muted-pill">Offline / Manual</span>'
+      : isDirectMode()
+      ? `<span class="pill-badge">${pluggyConfigured ? 'Open Finance direto' : 'Configurar Pluggy'}</span>`
+      : syncStatus === 'online'
       ? '<span class="pill-badge">Open Finance ativo</span>'
       : syncStatus === 'offline'
       ? '<span class="pill-badge muted-pill">Modo offline</span>'
@@ -818,8 +927,9 @@ function renderTopbar() {
   $('#month').textContent = shortMonthLabel(month);
   const left = $('#topbar-left');
   if (tab === 'home') {
+    const greet = syncMeta.userName ? `Olá, ${esc(syncMeta.userName)}` : 'Minhas Finanças';
     left.innerHTML = `<div class="avatar"><img src="icon-192.png" alt="Finanças"></div>
-      <div><div class="greeting-title">Olá, Vitor</div><div class="greeting-sub">Visão geral</div></div>`;
+      <div><div class="greeting-title">${greet}</div><div class="greeting-sub">Visão geral</div></div>`;
   } else {
     const titles = { list: 'Extrato', cards: 'Cartões', card: 'Fatura', bills: 'Contas', goals: 'Metas', report: 'Relatório' };
     left.innerHTML = `<h1 class="page-title">${titles[tab] || 'Finanças'}</h1>`;
@@ -876,6 +986,9 @@ function upsert(list, item) {
 }
 const remove = (key, id) => () => {
   state[key] = state[key].filter((x) => x.id !== id);
+  if (key === 'transactions' && isDirectMode()) {
+    localDb.markSeenByTxId(id, 'ignored');
+  }
   if (syncMeta.deletedIds[key] && !syncMeta.deletedIds[key].includes(id)) {
     syncMeta.deletedIds[key].push(id);
   }
@@ -1078,7 +1191,8 @@ function goalForm(goal) {
 
 function settingsForm() {
   const sign = state.initialBalance < 0 ? '-' : '';
-  const cfg = serverConfig || { autoImport: true, importFutureInstallments: true, ignoreInternalTransfers: true, syncFromDate: '' };
+  const cfg = (isDirectMode() ? localDb.getConfig() : serverConfig) || { autoImport: true, importFutureInstallments: true, ignoreInternalTransfers: true, syncFromDate: '' };
+  const dp = syncMeta.directPluggy || {};
   const banksHtml = Object.values(cfg.bankMeta || {})
     .map((b) => {
       const bankAccs = (b.accounts || []).filter((a) => a.type === 'BANK' && typeof a.balance === 'number');
@@ -1087,25 +1201,48 @@ function settingsForm() {
       return `<div class="muted">${esc(b.name)}: ${b.status === 'UPDATED' ? 'conectado' : esc(b.status || 'aguardando')}${balText}</div>`;
     })
     .join('');
+
+  const modeStatus = isDirectMode()
+    ? (cfg.lastSyncAt ? `Modo direto (sem servidor) · última sync ${new Date(cfg.lastSyncAt).toLocaleString('pt-BR')}` : 'Modo direto no aparelho (Pluggy Passport, somente leitura).')
+    : isServerMode()
+    ? (syncStatus === 'online' ? `Servidor online${cfg.lastSyncAt ? ` · última sync ${new Date(cfg.lastSyncAt).toLocaleString('pt-BR')}` : ''}` : 'Servidor offline (funcionando localmente).')
+    : 'Funcionando 100% offline e manual neste aparelho.';
+
   const syncBlock = demo
     ? ''
     : `<div class="settings-group">
-        <h3>Servidor & Open Finance</h3>
-        ${nothing(syncStatus === 'online' ? `Servidor online${cfg.lastSyncAt ? ` · última sync ${new Date(cfg.lastSyncAt).toLocaleString('pt-BR')}` : ''}` : 'Servidor offline (funcionando localmente).')}
+        <h3>Open Finance & Sincronização</h3>
+        ${select('Modo de uso', 'syncMode', [
+          ['manual', 'Somente manual (100% offline)'],
+          ['direct', 'Open Finance direto no aparelho (sem servidor)'],
+          ['server', 'Servidor próprio (Docker / Homelab)'],
+        ], syncMeta.mode)}
+        ${nothing(modeStatus)}
         ${banksHtml}
-        ${field('URL do servidor (vazio = mesmo endereço)', 'serverUrl', syncMeta.serverUrl, 'placeholder="http://100.96.172.97:3003"')}
-        ${dateField('Sincronizar bancos a partir de', 'syncFromDate', cfg.syncFromDate || '')}
-        <label><input type="checkbox" name="autoImport" ${cfg.autoImport !== false ? 'checked' : ''}>Importar automaticamente (só duplicatas pedem confirmação)</label>
-        <label><input type="checkbox" name="importFutureInstallments" ${cfg.importFutureInstallments !== false ? 'checked' : ''}>Importar parcelas futuras do cartão</label>
-        <label><input type="checkbox" name="ignoreInternalTransfers" ${cfg.ignoreInternalTransfers !== false ? 'checked' : ''}>Ignorar transferências entre seus próprios bancos</label>
-        ${button('Sincronizar bancos agora (Open Finance)', 'pluggySync', '', 'btn wide')}
-        ${button('Calibrar saldo com os bancos', 'calibrateBalance', '', 'btn ghost wide')}
-        ${button('Recomeçar limpo do Open Finance', 'cleanResync', '', 'btn ghost wide')}
+        <div id="serverFields">
+          ${field('URL do servidor (vazio = mesmo endereço)', 'serverUrl', syncMeta.serverUrl, 'placeholder="http://seu-servidor:3003"')}
+        </div>
+        <div id="directFields">
+          ${nothing('Suas chaves do Pluggy Passport ficam salvas apenas neste aparelho (acesso somente leitura).')}
+          ${field('Pluggy Client ID', 'pluggyClientId', dp.clientId || '', 'placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" autocomplete="off"')}
+          ${field('Pluggy Client Secret', 'pluggyClientSecret', dp.clientSecret || '', 'type="password" placeholder="Seu clientSecret" autocomplete="off"')}
+          <label>Bancos conectados (Nome:itemId, um por linha)<textarea name="pluggyItems" placeholder="Nubank:uuid-do-item&#10;Itau:uuid-do-item">${esc(dp.itemsText || '')}</textarea></label>
+        </div>
+        <div id="openFinanceOpts">
+          ${dateField('Sincronizar bancos a partir de', 'syncFromDate', cfg.syncFromDate || '')}
+          <label><input type="checkbox" name="autoImport" ${cfg.autoImport !== false ? 'checked' : ''}>Importar automaticamente (só duplicatas pedem confirmação)</label>
+          <label><input type="checkbox" name="importFutureInstallments" ${cfg.importFutureInstallments !== false ? 'checked' : ''}>Importar parcelas futuras do cartão</label>
+          <label><input type="checkbox" name="ignoreInternalTransfers" ${cfg.ignoreInternalTransfers !== false ? 'checked' : ''}>Ignorar transferências entre seus próprios bancos</label>
+          ${button('Sincronizar bancos agora (Open Finance)', 'pluggySync', '', 'btn wide')}
+          ${button('Calibrar saldo com os bancos', 'calibrateBalance', '', 'btn ghost wide')}
+          ${button('Recomeçar limpo do Open Finance', 'cleanResync', '', 'btn ghost wide')}
+        </div>
       </div>`;
 
   openForm(
     'Ajustes',
-    field('Saldo inicial (quanto você tinha ao começar)', 'balance', sign + centsToInput(Math.abs(state.initialBalance)), 'inputmode="text" required') +
+    field('Seu nome (saudação na tela inicial)', 'userName', syncMeta.userName || '', 'maxlength="24" placeholder="Opcional"') +
+      field('Saldo inicial (quanto você tinha ao começar)', 'balance', sign + centsToInput(Math.abs(state.initialBalance)), 'inputmode="text" required') +
       syncBlock +
       '<div class="settings-group"><h3>Backup</h3>' +
       (native && !demo
@@ -1126,20 +1263,45 @@ function settingsForm() {
       }
       state.initialBalance = negative ? -cents : cents;
       if (!demo) {
+        syncMeta.userName = (d.userName || '').trim();
+        syncMeta.mode = d.syncMode || syncMeta.mode;
         syncMeta.serverUrl = (d.serverUrl || '').trim();
+        syncMeta.directPluggy = {
+          clientId: (d.pluggyClientId || '').trim(),
+          clientSecret: (d.pluggyClientSecret || '').trim(),
+          itemsText: (d.pluggyItems || '').trim(),
+        };
         saveSyncMeta();
-        apiJson('/api/config', {
-          method: 'PUT',
-          body: JSON.stringify({
-            syncFromDate: parsedFrom,
-            autoImport: Boolean(d.autoImport),
-            importFutureInstallments: Boolean(d.importFutureInstallments),
-            ignoreInternalTransfers: Boolean(d.ignoreInternalTransfers),
-          }),
-        }).then((r) => { serverConfig = r.config; }).catch(() => {});
+        const cfgPayload = {
+          syncFromDate: parsedFrom,
+          autoImport: Boolean(d.autoImport),
+          importFutureInstallments: Boolean(d.importFutureInstallments),
+          ignoreInternalTransfers: Boolean(d.ignoreInternalTransfers),
+        };
+        if (isDirectMode()) {
+          serverConfig = localDb.setConfig(cfgPayload);
+          pluggyConfigured = buildDirectPluggy().isConfigured();
+        } else if (isServerMode()) {
+          apiJson('/api/config', { method: 'PUT', body: JSON.stringify(cfgPayload) })
+            .then((r) => { serverConfig = r.config; })
+            .catch(() => {});
+        }
       }
     },
   );
+
+  const modeEl = form.elements.syncMode;
+  if (modeEl) {
+    const toggleModeFields = () => {
+      const m = modeEl.value;
+      $('#serverFields').hidden = m !== 'server';
+      $('#directFields').hidden = m !== 'direct';
+      $('#openFinanceOpts').hidden = m === 'manual';
+    };
+    modeEl.onchange = toggleModeFields;
+    toggleModeFields();
+  }
+
   $('#file').onchange = async (event) => {
     try {
       const data = c.readBackup(await event.target.files[0].text());
@@ -1147,7 +1309,12 @@ function settingsForm() {
       state = data;
       dialog.close();
       save({ skipRemote: true });
-      if (!demo) {
+      if (!demo && isDirectMode()) {
+        localDb.clearAllPendingReviews();
+        pendingReviews = [];
+        syncNotice = 'Backup restaurado localmente. Toque em sincronizar para atualizar o Open Finance.';
+        render();
+      } else if (!demo && isServerMode()) {
         try {
           const restored = await apiJson('/api/state/restore', {
             method: 'POST',
@@ -1209,16 +1376,33 @@ const actions = {
     else window.print();
   },
   settings: settingsForm,
-  syncNow: () => syncWithServer({ triggerPluggy: pluggyConfigured }),
+  syncNow: () => syncWithServer({ triggerPluggy: isDirectMode() || pluggyConfigured }),
   pluggySync: () => {
     const rawFrom = form.elements?.syncFromDate?.value?.trim() || '';
     const isoFrom = rawFrom ? c.parseDate(rawFrom) || '' : '';
+    if (form.elements?.syncMode) {
+      syncMeta.mode = form.elements.syncMode.value;
+      syncMeta.serverUrl = (form.elements.serverUrl?.value || '').trim();
+      syncMeta.directPluggy = {
+        clientId: (form.elements.pluggyClientId?.value || '').trim(),
+        clientSecret: (form.elements.pluggyClientSecret?.value || '').trim(),
+        itemsText: (form.elements.pluggyItems?.value || '').trim(),
+      };
+      saveSyncMeta();
+    }
     dialog.close();
     syncWithServer({ triggerPluggy: true, syncFromDate: isoFrom });
   },
   calibrateBalance: async () => {
     dialog.close();
     try {
+      if (isDirectMode()) {
+        const res = calibrateBalanceFromPluggy({ db: localDb });
+        state = c.readBackup(JSON.stringify(res.state));
+        syncNotice = `Saldo calibrado com os bancos: ${money(res.targetBalanceCents)}.`;
+        render();
+        return;
+      }
       const res = await apiJson('/api/pluggy/calibrate-balance', { method: 'POST', body: '{}' });
       adoptServerPayload(res);
       syncNotice = `Saldo calibrado com os bancos: ${money(res.targetBalanceCents)}.`;
@@ -1235,11 +1419,21 @@ const actions = {
     syncStatus = 'busy';
     updateSyncButton();
     try {
-      const res = await apiJson('/api/pluggy/clean-resync', {
-        method: 'POST',
-        body: JSON.stringify({ syncFromDate: isoFrom, calibrateBalance: true }),
-      });
-      adoptServerPayload(res);
+      let res;
+      if (isDirectMode()) {
+        const pluggy = buildDirectPluggy();
+        if (!pluggy.isConfigured()) throw new Error('Configure Client ID, Client Secret e bancos primeiro.');
+        res = await cleanResyncFromPluggy({ db: localDb, pluggy, syncFromDate: isoFrom, preserveUnlinkedCards: true, calibrateBalance: true });
+        state = c.readBackup(JSON.stringify(res.state));
+        pendingReviews = res.pendingReviews;
+        serverConfig = res.config;
+      } else {
+        res = await apiJson('/api/pluggy/clean-resync', {
+          method: 'POST',
+          body: JSON.stringify({ syncFromDate: isoFrom, preserveUnlinkedCards: true, calibrateBalance: true }),
+        });
+        adoptServerPayload(res);
+      }
       const s = res.summary || {};
       const bal = res.calibrated ? ` · saldo calibrado em ${money(res.calibrated.targetBalanceCents)}` : '';
       syncNotice = `Recomeço limpo concluído (${day(isoFrom)}): ${s.imported || 0} importado(s), ${s.review || 0} para revisar${bal}.`;
@@ -1345,6 +1539,15 @@ document.addEventListener('click', (event) => {
 
 async function resolveReview(externalId, action) {
   try {
+    if (isDirectMode()) {
+      const res = resolvePendingReviewItem({ db: localDb, externalId, action });
+      state = c.readBackup(JSON.stringify(res.state));
+      pendingReviews = res.pendingReviews;
+      render();
+      autoBackup();
+      scheduleReminders();
+      return;
+    }
     const res = await apiJson(`/api/pluggy/review/${encodeURIComponent(externalId)}`, {
       method: 'POST',
       body: JSON.stringify({ action }),

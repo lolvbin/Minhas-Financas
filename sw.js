@@ -1,6 +1,6 @@
 // Busca na rede primeiro; sem internet, usa a cópia guardada.
-const CACHE = 'financas-v4';
-const FILES = ['./', 'index.html', 'style.css', 'app.js', 'core.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
+const CACHE = 'financas-v5';
+const FILES = ['./', 'index.html', 'style.css', 'app.js', 'core.js', 'pluggy.js', 'sync-engine.js', 'local-store.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();

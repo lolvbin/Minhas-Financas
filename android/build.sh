@@ -7,7 +7,10 @@ cd "$(dirname "$0")"
 JAR=/usr/lib/android-sdk/platforms/android-23/android.jar
 rm -rf build
 mkdir -p build/assets build/classes res/drawable
-cp ../index.html ../style.css ../app.js ../core.js ../manifest.webmanifest ../icon-192.png ../icon-512.png build/assets/
+cp ../index.html ../style.css ../app.js ../core.js ../pluggy.js ../sync-engine.js ../local-store.js ../manifest.webmanifest ../icon-192.png ../icon-512.png build/assets/
+if [ -n "${DEFAULT_SERVER_URL:-}" ]; then
+  sed -i "s|<script type=\"module\" src=\"app.js\">|<script>window.DEFAULT_SERVER_URL='${DEFAULT_SERVER_URL}';</script>\n  &|" build/assets/index.html
+fi
 cp ../icon-192.png res/drawable/icon.png
 
 APK=../Financas.apk

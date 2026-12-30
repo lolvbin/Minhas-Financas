@@ -10,6 +10,7 @@ import {
   cleanResyncFromPluggy,
 } from './sync.js';
 import * as core from '../core.js';
+import { createLocalStore } from '../local-store.js';
 
 function makeMockPluggy({ items, accountsByItemId, txsByAccountId }) {
   return {
@@ -404,4 +405,49 @@ test('billId locks closing-day installments and late fees to the closed bill mon
   assert.equal(janInv.total, 1690 + 51661);
 
   db.close();
+});
+
+test('serverless direct mode (localStorage adapter) runs full Pluggy sync, dedup, overdraft bill, and balance calibration without backend', async () => {
+  const mem = new Map();
+  const fakeStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k),
+  };
+  const db = createLocalStore(fakeStorage);
+  db.setConfig({ syncFromDate: '2026-12-01', autoImport: true });
+
+  const pluggy = makeMockPluggy({
+    items: [{ name: 'Nubank', id: 'item-nu' }],
+    accountsByItemId: {
+      'item-nu': [
+        { id: 'acc-nu-chk', type: 'BANK', subtype: 'CHECKING_ACCOUNT', name: 'Nubank', balance: 1200.5 },
+        { id: 'acc-nu-od', type: 'BANK', subtype: 'CHECKING_ACCOUNT', name: 'Itau', balance: -300.0 },
+        { id: 'acc-nu-card', type: 'CREDIT', subtype: 'CREDIT_CARD', name: 'gold', creditData: { creditLimit: 2000, balanceDueDate: '2026-12-14' } },
+      ],
+    },
+    txsByAccountId: {
+      'acc-nu-chk': [
+        { id: 'dir-1', date: '2026-12-20', type: 'DEBIT', amount: -45.0, status: 'POSTED', category: 'Groceries', description: 'MERCADO' },
+      ],
+      'acc-nu-od': [],
+      'acc-nu-card': [
+        { id: 'dir-2', date: '2026-12-22', type: 'DEBIT', amount: 80.0, status: 'POSTED', category: 'Eating out', description: 'PIZZARIA' },
+      ],
+    },
+  });
+
+  const first = await runPluggySync({ db, pluggy });
+  assert.equal(first.summary.imported, 2);
+  assert.equal(first.state.cards.length, 1);
+  assert.equal(first.state.bills.some((b) => b.pluggyOverdraftAccountId === 'acc-nu-od' && b.cents === 30000), true);
+
+  const cal = calibrateBalanceFromPluggy({ db });
+  assert.equal(cal.targetBalanceCents, 120050);
+  assert.equal(core.accountBalance(cal.state), 120050);
+
+  // Re-syncing in serverless mode must import 0 duplicates!
+  const second = await runPluggySync({ db, pluggy });
+  assert.equal(second.summary.imported, 0);
+  assert.equal(second.summary.skipped, 2);
 });
